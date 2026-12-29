@@ -5731,6 +5731,14 @@ auto MasterService::CleanupStaleBeforeWrite(const char* why,
     const std::string& key = accessor.GetKey();
     const TenantId& tenant_id = accessor.GetTenantId();
     auto& metadata = accessor.Get();
+    // A pending REMOVE still owns its replicas until the durable callback.
+    // Reject retries before a put can report success or reuse those buffers.
+    if (enable_oplog_ && metadata.CountReplicas() != 0 &&
+        metadata.AllReplicas([](const Replica& replica) {
+            return replica.status() == ReplicaStatus::REMOVED;
+        })) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
     auto cleanup_plan = BuildStaleHandleCleanupPlan(metadata);
     if (cleanup_plan.removed_ids.empty()) {
         return {};

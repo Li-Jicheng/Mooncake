@@ -7405,6 +7405,62 @@ TEST_F(MasterServiceHATest, RemoveHidesBeforeDurableAndReleasesAfterFinalize) {
     EXPECT_TRUE(after_finalize.has_value()) << toString(after_finalize.error());
 }
 
+TEST_F(MasterServiceHATest, SameKeyWritesWaitForRemoveFinalization) {
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    auto service_config = MasterServiceConfig::builder()
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id("test_pending_remove_rewrite")
+                              .set_oplog_batch_max_entries(1)
+                              .build();
+    MasterService service(service_config);
+    auto* writer = InstallGatedWriter(service, backend);
+    struct ReleaseOnExit {
+        BlockingBatchHaKvBackend& backend;
+        GatedOrderedOpLogWriter& writer;
+        ~ReleaseOnExit() {
+            backend.AllowTxn();
+            writer.ResumeCallbacks();
+        }
+    } release{*backend, *writer};
+
+    auto mounted = PrepareSimpleSegment(service, "pending_remove_seg");
+    ASSERT_TRUE(writer->PauseCallbacksAfter(1));
+    const std::string key = "pending_remove_key";
+    PutObject(service, mounted.client_id, key);
+    ASSERT_TRUE(writer->PauseCallbacksAfter(2));
+
+    backend->BlockTxn();
+    ASSERT_TRUE(service.Remove(key, kDefaultTenant, /*force=*/true));
+    ASSERT_TRUE(backend->WaitForBlockedTxn());
+    ReplicateConfig config;
+    config.replica_num = 1;
+    const auto expect_pending = [](const auto& result) {
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, result.error());
+    };
+    expect_pending(
+        service.PutStart(mounted.client_id, key, kDefaultTenant, 1024, config));
+    expect_pending(service.UpsertStart(mounted.client_id, key, kDefaultTenant,
+                                       1024, config));
+
+    // An old put timestamp must not let a retry discard the removed replicas.
+    ASSERT_TRUE(MasterServiceTestPeer(service).SetPutStartTimeForTesting(
+        kDefaultTenant, key,
+        std::chrono::system_clock::now() - std::chrono::hours(1)));
+    expect_pending(
+        service.PutStart(mounted.client_id, key, kDefaultTenant, 1024, config));
+    expect_pending(service.UpsertStart(mounted.client_id, key, kDefaultTenant,
+                                       2048, config));
+    EXPECT_FALSE(service.GetReplicaList(key, kDefaultTenant).has_value());
+
+    backend->AllowTxn();
+    ASSERT_TRUE(writer->RunCallbacksThrough(3));
+    writer->ResumeCallbacks();
+    PutObject(service, mounted.client_id, key);
+    EXPECT_TRUE(service.GetReplicaList(key, kDefaultTenant).has_value());
+}
+
 TEST_F(MasterServiceHATest, BatchRemoveWritesBatchRecordOpLog) {
     const std::string cluster_id = "test_batch_record_batch_remove_cluster";
     auto backend = std::make_shared<FakeBatchHaKvBackend>();
